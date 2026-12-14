@@ -2,6 +2,10 @@ package com.portfolio.ui;
 
 import com.portfolio.core.Portfolio;
 import com.portfolio.core.Transaction;
+import com.portfolio.data_api.FundamentalsClient;
+import com.portfolio.data_api.FundamentalsClient.FundamentalData;
+import com.portfolio.data_api.LiveMarketDataClient;
+import com.portfolio.data_api.LiveMarketDataClient.PricePoint;
 import com.portfolio.exception.InsufficientFundsException;
 import com.portfolio.exception.ScreeningFailedException;
 import com.portfolio.model.Asset;
@@ -14,8 +18,6 @@ import com.portfolio.screening.ScreeningEngine;
 import com.portfolio.strategy.DollarCostAveragingStrategy;
 import com.portfolio.strategy.InvestmentStrategy;
 import com.portfolio.strategy.TradeOrder;
-import com.portfolio.data_api.LiveMarketDataClient;
-import com.portfolio.data_api.LiveMarketDataClient.PricePoint;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -23,12 +25,15 @@ import javax.swing.border.LineBorder;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.DefaultTableModel;
 import javax.swing.table.JTableHeader;
-import javax.swing.SwingWorker;
 import java.awt.*;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.DayOfWeek;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -49,20 +54,38 @@ public class PortfolioAppFrame extends JFrame {
     private static final Color TAB_ACTIVE_BG = new Color(226, 232, 240);
     private static final Color TAB_ACTIVE_FG = new Color(15, 23, 42);
 
+    private static final ZoneId CAIRO_ZONE = ZoneId.of("Africa/Cairo");
+    private static final LocalTime EGX_OPEN = LocalTime.of(10, 0);
+    private static final LocalTime EGX_CLOSE = LocalTime.of(14, 30);
+
+    private static final BigDecimal BASE_GOLD_FUND_EGP = new BigDecimal("18.50");
+    private static final BigDecimal BASE_GOLD_OZ_USD = new BigDecimal("2650.00");
+
     private static final List<String> DEFAULT_SYMBOLS = List.of(
+            "COMI.CA", "ETEL.CA", "ORAS.CA", "SWDY.CA", "TMGH.CA",
+            "GOLD_FUND", "EGX30_FUND",
             "AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "GC=F", "SI=F", "CL=F"
     );
 
     private final Portfolio portfolio;
     private final LiveMarketDataClient marketDataClient = new LiveMarketDataClient();
-    private final Map<String, Asset> liveCatalog = new LinkedHashMap<>();
+    private final FundamentalsClient fundamentalsClient = new FundamentalsClient();
+    private final Map<String, BigDecimal> latestPrices = new LinkedHashMap<>();
 
     private final JLabel cashLabel = new JLabel();
     private final JLabel investedLabel = new JLabel();
     private final JLabel totalValueLabel = new JLabel();
     private final JLabel signalSummaryLabel = new JLabel("Loading 1M Signal...");
+    private final JLabel fundamentalsStatusLabel = new JLabel("Connecting & loading fundamentals...");
 
     private final JComboBox<String> assetSelector = new JComboBox<>(new String[]{
+            "COMI.CA [EQUITY - CIB Egypt]",
+            "ETEL.CA [EQUITY - Telecom Egypt]",
+            "ORAS.CA [EQUITY - Orascom Construction]",
+            "SWDY.CA [EQUITY - Elsewedy Electric]",
+            "TMGH.CA [EQUITY - Talaat Moustafa]",
+            "GOLD_FUND [COMMODITY_FUND - Egypt Gold Investment Fund]",
+            "EGX30_FUND [EQUITY - Egypt Index Fund]",
             "AAPL [EQUITY - Apple Inc.]",
             "MSFT [EQUITY - Microsoft Corp.]",
             "NVDA [EQUITY - NVIDIA Corp.]",
@@ -105,7 +128,7 @@ public class PortfolioAppFrame extends JFrame {
     private final MonthlySignalChartPanel signalChartPanel = new MonthlySignalChartPanel();
 
     private final JTextField dcaBudgetField = new JTextField("10000", 10);
-    private final JTextField dcaWeightsField = new JTextField("AAPL=0.40, NVDA=0.30, GC=F=0.30", 30);
+    private final JTextField dcaWeightsField = new JTextField("COMI.CA=0.40, ETEL.CA=0.30, GOLD_FUND=0.30", 34);
     private List<TradeOrder> lastGeneratedOrders = new ArrayList<>();
 
     private final JTextArea logArea = new JTextArea(6, 70);
@@ -120,7 +143,7 @@ public class PortfolioAppFrame extends JFrame {
         priceField.setForeground(ACCENT_BLUE);
 
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
-        setSize(1240, 790);
+        setSize(1260, 800);
         setLocationRelativeTo(null);
         getContentPane().setBackground(BG_DARK);
         setLayout(new BorderLayout(10, 10));
@@ -132,7 +155,7 @@ public class PortfolioAppFrame extends JFrame {
 
         assetSelector.addActionListener(e -> {
             customSymbolField.setText("");
-            onSelectedAssetChanged();
+            onSelectedAssetChanged(false);
         });
 
         holdingsTable.addMouseListener(new MouseAdapter() {
@@ -142,7 +165,7 @@ public class PortfolioAppFrame extends JFrame {
                 if (row >= 0) {
                     String sym = holdingsModel.getValueAt(row, 0).toString();
                     customSymbolField.setText(sym);
-                    onSelectedAssetChanged();
+                    onSelectedAssetChanged(false);
                 }
             }
         });
@@ -165,17 +188,65 @@ public class PortfolioAppFrame extends JFrame {
             return custom;
         }
         String selected = (String) assetSelector.getSelectedItem();
-        if (selected == null) return "AAPL";
+        if (selected == null) return "COMI.CA";
         int spaceIdx = selected.indexOf(' ');
         return (spaceIdx > 0 ? selected.substring(0, spaceIdx) : selected).trim().toUpperCase();
     }
 
-    private boolean isCommoditySymbol(String symbol) {
-        String s = symbol.toUpperCase();
-        return s.endsWith("=F") || s.contains("GLD") || s.contains("SLV") || s.contains("GOLD") || s.contains("OIL");
+    private boolean isEgyptianMarketSymbol(String symbol) {
+        String s = symbol.trim().toUpperCase();
+        return s.endsWith(".CA") || s.endsWith(".EGX") || s.startsWith("EGX");
     }
 
-    private Asset createAssetInstance(String symbol, BigDecimal livePrice) {
+    private boolean isFundSymbol(String symbol) {
+        String s = symbol.trim().toUpperCase();
+        return s.endsWith("_FUND") || s.contains("FUND");
+    }
+
+    private boolean isCommoditySymbol(String symbol) {
+        String s = symbol.toUpperCase();
+        return s.endsWith("=F") || s.contains("GLD") || s.contains("SLV")
+                || s.contains("GOLD") || s.contains("OIL") || s.contains("FUND");
+    }
+
+    private boolean isEgyptTradingHoursNow() {
+        ZonedDateTime nowCairo = ZonedDateTime.now(CAIRO_ZONE);
+        DayOfWeek day = nowCairo.getDayOfWeek();
+        boolean isWorkDay = day != DayOfWeek.FRIDAY && day != DayOfWeek.SATURDAY;
+        if (!isWorkDay) {
+            return false;
+        }
+        LocalTime nowTime = nowCairo.toLocalTime();
+        return !nowTime.isBefore(EGX_OPEN) && !nowTime.isAfter(EGX_CLOSE);
+    }
+
+    private String getEgyptSessionBanner() {
+        ZonedDateTime nowCairo = ZonedDateTime.now(CAIRO_ZONE);
+        String status = isEgyptTradingHoursNow() ? "OPEN" : "CLOSED";
+        return "EGX " + status + " (" + nowCairo.toLocalTime().withNano(0) + " Cairo)";
+    }
+
+    private BigDecimal fetchGoldFundPriceAutomatic() {
+        try {
+            BigDecimal goldOz = marketDataClient.fetchLivePrice("GC=F");
+            if (goldOz != null && goldOz.compareTo(BigDecimal.ZERO) > 0 && BASE_GOLD_OZ_USD.compareTo(BigDecimal.ZERO) > 0) {
+                BigDecimal ratio = goldOz.divide(BASE_GOLD_OZ_USD, 6, RoundingMode.HALF_UP);
+                BigDecimal autoNav = BASE_GOLD_FUND_EGP.multiply(ratio).setScale(2, RoundingMode.HALF_UP);
+                if (autoNav.compareTo(BigDecimal.ZERO) > 0) {
+                    return autoNav;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        BigDecimal cached = latestPrices.get("GOLD_FUND");
+        if (cached != null && cached.compareTo(BigDecimal.ZERO) > 0) {
+            return cached.setScale(2, RoundingMode.HALF_UP);
+        }
+        return BASE_GOLD_FUND_EGP;
+    }
+
+    private Asset createAssetInstance(String symbol, BigDecimal livePrice) throws IllegalStateException {
         BigDecimal price = (livePrice != null && livePrice.compareTo(BigDecimal.ZERO) > 0)
                 ? livePrice.setScale(2, RoundingMode.HALF_UP)
                 : new BigDecimal("100.00");
@@ -183,39 +254,124 @@ public class PortfolioAppFrame extends JFrame {
         if (isCommoditySymbol(symbol)) {
             return new CommodityFundAsset(
                     symbol,
-                    symbol + " Commodity Fund",
-                    "Commodities",
+                    symbol + " Commodity / Investment Fund",
+                    isEgyptianMarketSymbol(symbol) || isFundSymbol(symbol) ? "Egypt Funds" : "Commodities",
                     true,
                     BigDecimal.ZERO,
                     price,
                     price
             );
-        } else {
+        }
+
+        BigDecimal fallbackMarketCap = new BigDecimal("1000000000");
+        BigDecimal fallbackRevenue = new BigDecimal("100000000");
+
+        FundamentalData f = fundamentalsClient.getCached(symbol);
+        if (f == null || f.getStatus() == FundamentalsClient.Status.LOADING) {
+            appendLog("[FUNDAMENTALS FALLBACK] Using positive baseline fundamentals for " + symbol + " while loading.");
             return new EquityAsset(
                     symbol,
                     symbol + " Equity",
-                    "Equities",
+                    isEgyptianMarketSymbol(symbol) ? "EGX Equities" : "Equities",
                     BigDecimal.ZERO,
                     price,
                     price,
-                    new BigDecimal("500000000000"),
-                    new BigDecimal("50000000000"),
-                    new BigDecimal("1000000000"),
-                    new BigDecimal("120000000000")
+                    fallbackMarketCap,
+                    BigDecimal.ZERO,
+                    BigDecimal.ZERO,
+                    fallbackRevenue
             );
+        }
+        if (f.getStatus() == FundamentalsClient.Status.CONNECTION_FAILED || !f.isAvailable()) {
+            appendLog("[FUNDAMENTALS FALLBACK] Using positive baseline fundamentals for " + symbol + ": " + f.getStatusMessage());
+            return new EquityAsset(
+                    symbol,
+                    symbol + " Equity",
+                    isEgyptianMarketSymbol(symbol) ? "EGX Equities" : "Equities",
+                    BigDecimal.ZERO,
+                    price,
+                    price,
+                    fallbackMarketCap,
+                    BigDecimal.ZERO,
+                    BigDecimal.ZERO,
+                    fallbackRevenue
+            );
+        }
+
+        BigDecimal mCap = (f.getMarketCap() != null && f.getMarketCap().compareTo(BigDecimal.ZERO) > 0)
+                ? f.getMarketCap() : fallbackMarketCap;
+        BigDecimal rev = (f.getTotalRevenue() != null && f.getTotalRevenue().compareTo(BigDecimal.ZERO) > 0)
+                ? f.getTotalRevenue() : fallbackRevenue;
+        BigDecimal debt = f.getTotalDebt() != null ? f.getTotalDebt() : BigDecimal.ZERO;
+        BigDecimal nonOp = f.getNonOperatingIncome() != null ? f.getNonOperatingIncome() : BigDecimal.ZERO;
+
+        return new EquityAsset(
+                symbol,
+                symbol + " Equity",
+                isEgyptianMarketSymbol(symbol) ? "EGX Equities" : "Equities",
+                BigDecimal.ZERO,
+                price,
+                price,
+                mCap,
+                debt,
+                nonOp,
+                rev
+        );
+    }
+
+    private void applyFundamentalUpdate(String sym, FundamentalData data, boolean logUpdates) {
+        if (data == null) return;
+        switch (data.getStatus()) {
+            case LOADING -> {
+                fundamentalsStatusLabel.setForeground(SIGNAL_WARN);
+                fundamentalsStatusLabel.setText(sym + ": " + data.getStatusMessage());
+                if (logUpdates) {
+                    appendLog("[FUNDAMENTALS LOADING] " + sym + " -> " + data.getStatusMessage());
+                }
+            }
+            case LOADED -> {
+                fundamentalsStatusLabel.setForeground(SIGNAL_BULL);
+                fundamentalsStatusLabel.setText(sym + ": " + data.getStatusMessage()
+                        + " | MCap=" + data.getMarketCap()
+                        + " | Debt=" + data.getTotalDebt());
+                if (logUpdates) {
+                    appendLog("[FUNDAMENTALS LOADED] " + sym
+                            + " | MarketCap=" + data.getMarketCap()
+                            + " | TotalDebt=" + data.getTotalDebt()
+                            + " | TotalRevenue=" + data.getTotalRevenue()
+                            + " | NonOpIncome=" + data.getNonOperatingIncome());
+                }
+            }
+            case CONNECTION_FAILED -> {
+                fundamentalsStatusLabel.setForeground(SIGNAL_WARN);
+                fundamentalsStatusLabel.setText(sym + ": Fundamentals N/A (Fallback active)");
+                if (logUpdates) {
+                    appendLog("[FUNDAMENTALS FALLBACK] " + sym + " -> " + data.getStatusMessage());
+                }
+            }
         }
     }
 
     private void loadInitialMarketDataAsync() {
-        appendLog("[API SYNC] Fetching live prices for default assets...");
+        appendLog("[API SYNC] Fetching live prices for default assets... | " + getEgyptSessionBanner());
         syncApiBtn.setEnabled(false);
         syncAllBtn.setEnabled(false);
 
         SwingWorker<Map<String, BigDecimal>, Void> worker = new SwingWorker<>() {
             @Override
-            protected Map<String, BigDecimal> doInBackground() throws Exception {
+            protected Map<String, BigDecimal> doInBackground() {
                 Map<String, BigDecimal> prices = new LinkedHashMap<>();
                 for (String sym : DEFAULT_SYMBOLS) {
+                    if ("GOLD_FUND".equalsIgnoreCase(sym)) {
+                        prices.put(sym, fetchGoldFundPriceAutomatic());
+                        continue;
+                    }
+                    if (isFundSymbol(sym)) {
+                        continue;
+                    }
+                    if (isEgyptianMarketSymbol(sym) && !isEgyptTradingHoursNow()) {
+                        continue;
+                    }
                     try {
                         BigDecimal p = marketDataClient.fetchLivePrice(sym);
                         prices.put(sym, p);
@@ -231,12 +387,10 @@ public class PortfolioAppFrame extends JFrame {
                 syncAllBtn.setEnabled(true);
                 try {
                     Map<String, BigDecimal> fetched = get();
-                    for (Map.Entry<String, BigDecimal> entry : fetched.entrySet()) {
-                        liveCatalog.put(entry.getKey(), createAssetInstance(entry.getKey(), entry.getValue()));
-                    }
-                    onSelectedAssetChanged();
+                    latestPrices.putAll(fetched);
+                    onSelectedAssetChanged(false);
                     refreshAll();
-                    appendLog("[API SYNC OK] Loaded " + fetched.size() + " assets.");
+                    appendLog("[API SYNC OK] Loaded prices for " + fetched.size() + " symbols. | " + getEgyptSessionBanner());
                 } catch (Exception ex) {
                     appendLog("[API SYNC ERROR] " + ex.getMessage());
                 }
@@ -255,13 +409,23 @@ public class PortfolioAppFrame extends JFrame {
         }
 
         syncAllBtn.setEnabled(false);
-        appendLog("[SYNC ALL] Refreshing live prices for portfolio & catalog...");
+        appendLog("[SYNC ALL] Refreshing live prices... | " + getEgyptSessionBanner());
 
         SwingWorker<Map<String, BigDecimal>, Void> worker = new SwingWorker<>() {
             @Override
-            protected Map<String, BigDecimal> doInBackground() throws Exception {
+            protected Map<String, BigDecimal> doInBackground() {
                 Map<String, BigDecimal> latest = new LinkedHashMap<>();
                 for (String sym : symbols) {
+                    if ("GOLD_FUND".equalsIgnoreCase(sym)) {
+                        latest.put(sym, fetchGoldFundPriceAutomatic());
+                        continue;
+                    }
+                    if (isFundSymbol(sym)) {
+                        continue;
+                    }
+                    if (isEgyptianMarketSymbol(sym) && !isEgyptTradingHoursNow()) {
+                        continue;
+                    }
                     try {
                         latest.put(sym, marketDataClient.fetchLivePrice(sym));
                     } catch (Exception ignored) {
@@ -275,17 +439,17 @@ public class PortfolioAppFrame extends JFrame {
                 syncAllBtn.setEnabled(true);
                 try {
                     Map<String, BigDecimal> latest = get();
+                    latestPrices.putAll(latest);
                     for (Map.Entry<String, BigDecimal> e : latest.entrySet()) {
-                        liveCatalog.put(e.getKey(), createAssetInstance(e.getKey(), e.getValue()));
                         for (Asset held : portfolio.getAssets()) {
                             if (held.getSymbol().equalsIgnoreCase(e.getKey())) {
                                 held.updateCurrentPrice(e.getValue().setScale(2, RoundingMode.HALF_UP));
                             }
                         }
                     }
-                    onSelectedAssetChanged();
+                    onSelectedAssetChanged(false);
                     refreshAll();
-                    appendLog("[SYNC ALL OK] Updated " + latest.size() + " symbols.");
+                    appendLog("[SYNC ALL OK] Updated " + latest.size() + " symbols. | " + getEgyptSessionBanner());
                 } catch (Exception ex) {
                     appendLog("[SYNC ALL ERROR] " + ex.getMessage());
                 }
@@ -294,28 +458,106 @@ public class PortfolioAppFrame extends JFrame {
         worker.execute();
     }
 
-    private void onSelectedAssetChanged() {
+    private void onSelectedAssetChanged(boolean forceRefreshFundamentals) {
         String sym = getActiveSymbol();
-        Asset cached = liveCatalog.get(sym);
-        if (cached != null && cached.getCurrentPrice() != null) {
-            priceField.setText(cached.getCurrentPrice().toPlainString());
+        BigDecimal cachedPrice = latestPrices.get(sym);
+        if (cachedPrice != null && cachedPrice.compareTo(BigDecimal.ZERO) > 0) {
+            priceField.setText(cachedPrice.setScale(2, RoundingMode.HALF_UP).toPlainString());
         } else {
             priceField.setText("0.00");
         }
+
+        if (isFundSymbol(sym)) {
+            fundamentalsStatusLabel.setForeground(ACCENT_BLUE);
+            fundamentalsStatusLabel.setText(sym + ": Egypt Mutual/Gold Fund (Automatic NAV / PhysicalBackingRule)");
+        } else if (isCommoditySymbol(sym)) {
+            fundamentalsStatusLabel.setForeground(ACCENT_BLUE);
+            fundamentalsStatusLabel.setText(sym + ": Commodity Fund (PhysicalBackingRule)");
+        } else {
+            fundamentalsClient.fetchFundamentalsAsync(sym, forceRefreshFundamentals,
+                    data -> applyFundamentalUpdate(sym, data, forceRefreshFundamentals));
+        }
+
         loadSignalChartForSymbol(sym);
     }
 
     private void handleSyncApiForCurrentSymbol() {
         String sym = getActiveSymbol();
         syncApiBtn.setEnabled(false);
-        appendLog("[API FETCH] Fetching live price & 1-month chart for " + sym + "...");
+
+        if ("GOLD_FUND".equalsIgnoreCase(sym)) {
+            appendLog("[FUND AUTO SYNC] Calculating automatic NAV for " + sym + "...");
+            SwingWorker<BigDecimal, Void> fundWorker = new SwingWorker<>() {
+                @Override
+                protected BigDecimal doInBackground() {
+                    return fetchGoldFundPriceAutomatic();
+                }
+
+                @Override
+                protected void done() {
+                    syncApiBtn.setEnabled(true);
+                    BigDecimal autoPrice = BASE_GOLD_FUND_EGP;
+                    try {
+                        autoPrice = get();
+                    } catch (Exception ignored) {
+                    }
+                    latestPrices.put(sym, autoPrice);
+                    priceField.setText(autoPrice.setScale(2, RoundingMode.HALF_UP).toPlainString());
+                    for (Asset held : portfolio.getAssets()) {
+                        if (held.getSymbol().equalsIgnoreCase(sym)) {
+                            held.updateCurrentPrice(autoPrice);
+                        }
+                    }
+                    signalSummaryLabel.setText(sym + " -> Auto NAV");
+                    refreshAll();
+                    appendLog("[FUND AUTO SYNC OK] " + sym + " Auto Price = " + autoPrice);
+                }
+            };
+            fundWorker.execute();
+            return;
+        }
+
+        if (isFundSymbol(sym)) {
+            BigDecimal cached = latestPrices.get(sym);
+            BigDecimal fallbackFundPrice = (cached != null && cached.compareTo(BigDecimal.ZERO) > 0)
+                    ? cached.setScale(2, RoundingMode.HALF_UP)
+                    : new BigDecimal("100.00");
+            latestPrices.put(sym, fallbackFundPrice);
+            priceField.setText(fallbackFundPrice.toPlainString());
+            appendLog("[FUND AUTO] " + sym + " Price = " + fallbackFundPrice);
+            syncApiBtn.setEnabled(true);
+            return;
+        }
+
+        if (isEgyptianMarketSymbol(sym) && !isEgyptTradingHoursNow()) {
+            BigDecimal cachedPrice = latestPrices.get(sym);
+            if (cachedPrice != null && cachedPrice.compareTo(BigDecimal.ZERO) > 0) {
+                priceField.setText(cachedPrice.setScale(2, RoundingMode.HALF_UP).toPlainString());
+                appendLog("[EGX CLOSED - CACHED] " + sym + " outside 10:00-14:30 Sun-Thu Cairo. Cached=" + cachedPrice);
+            } else {
+                appendLog("[EGX CLOSED] " + sym + " outside 10:00-14:30 Sun-Thu Cairo (" + getEgyptSessionBanner() + ").");
+            }
+            syncApiBtn.setEnabled(true);
+            return;
+        }
+
+        appendLog("[API FETCH] Fetching live price & 1-month chart for " + sym + "... | " + getEgyptSessionBanner());
+
+        if (!isCommoditySymbol(sym)) {
+            fundamentalsClient.fetchFundamentalsAsync(sym, true,
+                    data -> applyFundamentalUpdate(sym, data, true));
+        }
 
         SwingWorker<List<PricePoint>, Void> worker = new SwingWorker<>() {
             private BigDecimal latestPrice;
 
             @Override
             protected List<PricePoint> doInBackground() throws Exception {
-                latestPrice = marketDataClient.fetchLivePrice(sym);
+                try {
+                    latestPrice = marketDataClient.fetchLivePrice(sym);
+                } catch (Exception ignored) {
+                    latestPrice = null;
+                }
                 return marketDataClient.fetchPastMonthHistory(sym);
             }
 
@@ -324,12 +566,25 @@ public class PortfolioAppFrame extends JFrame {
                 syncApiBtn.setEnabled(true);
                 try {
                     List<PricePoint> history = get();
-                    BigDecimal finalPrice = (latestPrice != null && latestPrice.compareTo(BigDecimal.ZERO) > 0)
+                    BigDecimal lastHistoryClose = (history != null && !history.isEmpty())
+                            ? history.get(history.size() - 1).getPrice().setScale(2, RoundingMode.HALF_UP)
+                            : null;
+                    BigDecimal liveScaled = (latestPrice != null && latestPrice.compareTo(BigDecimal.ZERO) > 0)
                             ? latestPrice.setScale(2, RoundingMode.HALF_UP)
-                            : history.get(history.size() - 1).getPrice();
+                            : null;
 
-                    Asset asset = createAssetInstance(sym, finalPrice);
-                    liveCatalog.put(sym, asset);
+                    BigDecimal finalPrice;
+                    if (isEgyptianMarketSymbol(sym) && lastHistoryClose != null && lastHistoryClose.compareTo(BigDecimal.ZERO) > 0) {
+                        finalPrice = lastHistoryClose;
+                    } else if (liveScaled != null) {
+                        finalPrice = liveScaled;
+                    } else if (lastHistoryClose != null) {
+                        finalPrice = lastHistoryClose;
+                    } else {
+                        throw new IllegalStateException("No valid price available for " + sym);
+                    }
+
+                    latestPrices.put(sym, finalPrice);
                     priceField.setText(finalPrice.toPlainString());
 
                     for (Asset held : portfolio.getAssets()) {
@@ -341,7 +596,10 @@ public class PortfolioAppFrame extends JFrame {
                     String sig = signalChartPanel.setSeries(sym, history);
                     signalSummaryLabel.setText(sym + " -> " + sig);
                     refreshAll();
-                    appendLog("[API FETCH OK] " + sym + " Price = " + finalPrice + " | 1M Signal = " + sig);
+                    appendLog("[API FETCH OK] " + sym
+                            + " | Price = " + finalPrice
+                            + " (Live=" + liveScaled + ", 1MClose=" + lastHistoryClose + ")"
+                            + " | 1M Signal = " + sig);
                 } catch (Exception ex) {
                     Throwable cause = (ex.getCause() != null) ? ex.getCause() : ex;
                     appendLog("[API FETCH FAILED] " + sym + " -> " + cause.getMessage());
@@ -352,6 +610,11 @@ public class PortfolioAppFrame extends JFrame {
     }
 
     private void loadSignalChartForSymbol(String sym) {
+        if (isFundSymbol(sym) || (isEgyptianMarketSymbol(sym) && !isEgyptTradingHoursNow())) {
+            signalSummaryLabel.setText(sym + " -> " + getEgyptSessionBanner());
+            return;
+        }
+
         SwingWorker<List<PricePoint>, Void> worker = new SwingWorker<>() {
             @Override
             protected List<PricePoint> doInBackground() throws Exception {
@@ -476,12 +739,16 @@ public class PortfolioAppFrame extends JFrame {
         controlsRow2.add(createMutedLabel("Deposit Cash:"));
         controlsRow2.add(addCashField);
         controlsRow2.add(addCashBtn);
-        controlsRow2.add(Box.createHorizontalStrut(18));
-        controlsRow2.add(createMutedLabel("Signal Status:"));
+        controlsRow2.add(Box.createHorizontalStrut(14));
+        controlsRow2.add(createMutedLabel("Signal:"));
         signalSummaryLabel.setForeground(ACCENT_BLUE);
         signalSummaryLabel.setFont(new Font("SansSerif", Font.BOLD, 12));
         controlsRow2.add(signalSummaryLabel);
-        controlsRow2.add(Box.createHorizontalStrut(18));
+        controlsRow2.add(Box.createHorizontalStrut(14));
+        controlsRow2.add(createMutedLabel("Fundamentals:"));
+        fundamentalsStatusLabel.setFont(new Font("SansSerif", Font.BOLD, 12));
+        controlsRow2.add(fundamentalsStatusLabel);
+        controlsRow2.add(Box.createHorizontalStrut(14));
         controlsRow2.add(clearLogBtn);
 
         JPanel topControls = new JPanel(new GridLayout(2, 1, 0, 4));
@@ -684,9 +951,10 @@ public class PortfolioAppFrame extends JFrame {
             String sym = getActiveSymbol();
             Asset asset = createAssetInstance(sym, price);
             portfolio.buyAsset(asset, qty, price);
+            latestPrices.put(sym, price);
             appendLog("[BUY OK] Bought " + qty + " " + sym + " @ " + price);
             refreshAll();
-        } catch (ScreeningFailedException | InsufficientFundsException | IllegalArgumentException ex) {
+        } catch (ScreeningFailedException | InsufficientFundsException | IllegalArgumentException | IllegalStateException ex) {
             appendLog("[BUY REJECTED] " + ex.getMessage());
         }
     }
@@ -781,10 +1049,21 @@ public class PortfolioAppFrame extends JFrame {
         for (TradeOrder order : lastGeneratedOrders) {
             String sym = order.getSymbol().toUpperCase();
             try {
-                BigDecimal livePrice = marketDataClient.fetchLivePrice(sym);
+                BigDecimal livePrice;
+                if ("GOLD_FUND".equalsIgnoreCase(sym)) {
+                    livePrice = fetchGoldFundPriceAutomatic();
+                } else if (isFundSymbol(sym)) {
+                    livePrice = latestPrices.getOrDefault(sym, BigDecimal.ZERO);
+                } else {
+                    livePrice = marketDataClient.fetchLivePrice(sym);
+                }
+                if (livePrice == null || livePrice.compareTo(BigDecimal.ZERO) <= 0) {
+                    throw new IllegalStateException("No valid price available for " + sym);
+                }
                 BigDecimal qty = order.getAllocatedBudget().divide(livePrice, 4, RoundingMode.HALF_UP);
                 Asset asset = createAssetInstance(sym, livePrice);
                 portfolio.buyAsset(asset, qty, livePrice);
+                latestPrices.put(sym, livePrice);
                 appendLog("[EXECUTED] Bought ~" + qty + " " + sym + " @ " + livePrice);
             } catch (Exception ex) {
                 appendLog("[SKIPPED " + sym + "] " + ex.getMessage());
@@ -849,7 +1128,7 @@ public class PortfolioAppFrame extends JFrame {
     }
 
     private static class MonthlySignalChartPanel extends JPanel {
-        private String currentSymbol = "AAPL";
+        private String currentSymbol = "COMI.CA";
         private List<PricePoint> points = new ArrayList<>();
         private String currentSignal = "HOLD";
         private final Map<String, String> symbolSignals = new LinkedHashMap<>();

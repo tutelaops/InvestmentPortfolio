@@ -10,6 +10,7 @@ public abstract class Asset {
     private BigDecimal quantity;
     private BigDecimal averageBuyPrice;
     private BigDecimal currentPrice;
+    private MarketType market = MarketType.EGX;
 
     protected Asset(String symbol, String name, BigDecimal quantity, BigDecimal averageBuyPrice, BigDecimal currentPrice){
         this.symbol = validateText(symbol,"Asset symbol");
@@ -101,6 +102,14 @@ public abstract class Asset {
 
     public BigDecimal getCurrentPrice(){
         return currentPrice;
+    }
+
+    public MarketType getMarket() {
+        return market != null ? market : MarketType.EGX;
+   }
+
+    public void setMarket(MarketType market) {
+        this.market = market;
     }
 
     //_______________<ignore case>________________________________________________________________________________________
